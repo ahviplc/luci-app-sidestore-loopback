@@ -35,6 +35,7 @@ The loopback runs on the router, so it works for any iPhone or iPad on your home
 - [Verify & Uninstall](#verify--uninstall)
 - [Using It over VPNs like WireGuard, and the Wi-Fi Requirement](#using-it-over-vpns-like-wireguard-and-the-wi-fi-requirement)
 - [Firmware Upgrades (`sysupgrade`) and `owut`](#firmware-upgrades-sysupgrade-and-owut)
+- [CLI-Only Alternative (No Package Required)](#cli-only-alternative-no-package-required)
 - [Changelog](#changelog)
 - [Repository Layout](#repository-layout)
 - [Publishing a Release](#publishing-a-release)
@@ -344,6 +345,36 @@ OpenWrt `sysupgrade` does not reinstall locally installed custom packages. To ha
 The files are then kept across `sysupgrade`. `pre-deinstall` removes only these lines when you uninstall the package.
 
 **`owut` / Attended Sysupgrade note:** `owut` builds a new image from the packages listed in apk's installed database. It may warn about or fail on `luci-app-sidestore-loopback` because the package isn't in the official online repositories. If that happens, exclude it from the image request, for example with `owut upgrade --remove luci-app-sidestore-loopback`. The preserved files in `/etc/sysupgrade.conf` still carry the app over.
+
+---
+
+## CLI-Only Alternative (No Package Required)
+
+If you don't need the LuCI UI (the toggle switch, device picker, validation, and live packet/traffic stats) and want zero-friction Attended Sysupgrade / `owut` without excluding an external `.apk`, you can drop a single file into `/etc/nftables.d/`. `fw4` loads every `*.nft` file in that directory automatically inside `table inet fw4`, and `sysupgrade` preserves `/etc/nftables.d/` natively, so there is no package to install or exclude.
+
+SSH in as `root` and create the file:
+
+```sh
+cat << 'EOF' > /etc/nftables.d/99-sidestore.nft
+chain sidestore_prerouting {
+  type filter hook prerouting priority -350; policy accept;
+  iifname "br-lan" ip daddr 10.7.0.1 ip daddr set ip saddr ip saddr set 10.7.0.1 notrack
+}
+EOF
+fw4 reload
+```
+
+To also cover WireGuard clients, replace `"br-lan"` with `{ "br-lan", "wg0" }` (use your WireGuard interface name if it isn't `wg0`).
+
+`priority -350` is used so the rule runs ahead of `fw4`'s `raw` chains at priority `-300` and ahead of connection tracking at `-200`.
+
+Use either this file or the LuCI package, not both at the same time. If both rules are active, each one swaps the addresses and the second swap undoes the first.
+
+To remove the CLI-only rule:
+
+```sh
+rm -f /etc/nftables.d/99-sidestore.nft && fw4 reload
+```
 
 ---
 
