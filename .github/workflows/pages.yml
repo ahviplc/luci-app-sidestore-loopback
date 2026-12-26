@@ -87,7 +87,7 @@ jobs:
           cp dist/taney-sidestore-loopback.pem dist/ 2>/dev/null || cp keys/taney-sidestore-loopback.pem dist/taney-sidestore-loopback.pem
           (cd site && sha256sum luci-app-sidestore-loopback-"$version".apk packages.adb taney-sidestore-loopback.pem > SHA256SUMS.txt)
 
-          cat > site/index.html <<EOF
+          cat > site/index.html <<'EOF'
           <!DOCTYPE html>
           <html lang="en">
           <head>
@@ -103,14 +103,14 @@ jobs:
           </head>
           <body>
             <h1>SideStore Loopback signed APK feed</h1>
-            <p>Signed APKv3 repository for <a href="https://github.com/taney/luci-app-sidestore-loopback">luci-app-sidestore-loopback</a> ${version} on OpenWrt 25.12+. Installs with <code>apk add</code> without <code>--allow-untrusted</code>.</p>
+            <p>Signed APKv3 repository for <a href="https://github.com/taney/luci-app-sidestore-loopback">luci-app-sidestore-loopback</a> __VERSION__ on OpenWrt 25.12+. Installs with <code>apk add</code> without <code>--allow-untrusted</code>.</p>
             <ul>
               <li><a href="packages.adb">packages.adb</a> — signed repository index</li>
-              <li><a href="luci-app-sidestore-loopback-${version}.apk">luci-app-sidestore-loopback-${version}.apk</a> — signed package</li>
+              <li><a href="luci-app-sidestore-loopback-__VERSION__.apk">luci-app-sidestore-loopback-__VERSION__.apk</a> — signed package</li>
               <li><a href="taney-sidestore-loopback.pem">taney-sidestore-loopback.pem</a> — feed public key (ECDSA P-256)</li>
               <li><a href="SHA256SUMS.txt">SHA256SUMS.txt</a></li>
             </ul>
-            <p>Public key SHA-256: <code>$(sha256sum keys/taney-sidestore-loopback.pem | cut -d ' ' -f1)</code></p>
+            <p>Public key SHA-256: <code>__KEYSHA__</code></p>
             <h2>Install on the router</h2>
             <pre>wget -O /etc/apk/keys/taney-sidestore-loopback.pem \
             https://taney.github.io/luci-app-sidestore-loopback/taney-sidestore-loopback.pem
@@ -123,6 +123,7 @@ jobs:
           EOF
           # The heredoc is indented to match the workflow; strip that indentation.
           sed -i 's/^          //' site/index.html
+          sed -i "s/__VERSION__/$version/g; s/__KEYSHA__/$(sha256sum keys/taney-sidestore-loopback.pem | cut -d ' ' -f1)/g" site/index.html
           ls -la site
 
       - name: Test signed feed installation on OpenWrt
@@ -169,6 +170,10 @@ jobs:
           echo "d09cb68dd78a7f7b1c4ed788ad42162e07ec094b20f66b382cd4f91c9443970f  $RUNNER_TEMP/openwrt.tar.gz" | sha256sum -c -
           root=$(mktemp -d)
           sudo tar -xzf "$RUNNER_TEMP/openwrt.tar.gz" -C "$root"
+          sudo cp /etc/resolv.conf "$root/tmp/resolv.conf"
+          sudo mount --bind /dev "$root/dev"
+          sudo mount -t proc proc "$root/proc"
+          sudo mkdir -p "$root/var/lock"
           curl -fsSL "$base/taney-sidestore-loopback.pem" | sudo tee "$root/etc/apk/keys/taney-sidestore-loopback.pem" >/dev/null
           cmp keys/taney-sidestore-loopback.pem "$root/etc/apk/keys/taney-sidestore-loopback.pem"
           echo "$base/packages.adb" | sudo tee "$root/etc/apk/repositories.d/sidestore-loopback.list"
@@ -186,4 +191,5 @@ jobs:
             exit 1
           fi
           echo "Live feed rejected without the public key"
+          sudo umount "$root/dev" "$root/proc" || true
           sudo rm -rf "$root"
