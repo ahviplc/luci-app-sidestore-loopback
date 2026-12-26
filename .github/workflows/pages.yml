@@ -1,0 +1,189 @@
+name: Publish signed APK feed
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'root/**'
+      - 'htdocs/**'
+      - 'scripts/**'
+      - 'Makefile'
+      - 'keys/**'
+      - '.github/scripts/build-apk.sh'
+      - '.github/workflows/pages.yml'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: apk-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Prepare apk-tools and OpenWrt
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz
+          curl -fsSL --retry 3 -o alpine.tar.gz "https://dl-cdn.alpinelinux.org/alpine/$archive" ||
+            curl -fsSL --retry 3 -o alpine.tar.gz "https://mirrors.edge.kernel.org/alpine/$archive"
+          echo 'b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53  alpine.tar.gz' | sha256sum -c -
+
+          mkdir alpine
+          tar -xzf alpine.tar.gz -C alpine ./sbin/apk ./lib ./usr/lib
+          cat > alpine/apk <<'EOF'
+          #!/bin/sh
+          root=${0%/*}
+          exec "$root/lib/ld-musl-x86_64.so.1" --library-path "$root/lib:$root/usr/lib" "$root/sbin/apk" "$@"
+          EOF
+          chmod +x alpine/apk
+          alpine/apk --version
+
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/openwrt.tar.gz" \
+            https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-25.12.6-x86-64-generic-targz-rootfs.tar.gz
+          echo "d09cb68dd78a7f7b1c4ed788ad42162e07ec094b20f66b382cd4f91c9443970f  $RUNNER_TEMP/openwrt.tar.gz" | sha256sum -c -
+
+      - name: Build signed APK and packages.adb
+        env:
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          if [ -z "${APK_SIGNING_KEY}" ]; then
+            echo "::error::APK_SIGNING_KEY is not set. Refusing to publish an unsigned feed."
+            exit 1
+          fi
+          version="$(sed -n 's/^PKG_VERSION:=//p' Makefile)-r$(sed -n 's/^PKG_RELEASE:=//p' Makefile)"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          export PATH="$RUNNER_TEMP/alpine:$PATH"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          if printf '%s' "$APK_SIGNING_KEY" | grep -q -- '-----BEGIN '; then
+            printf '%s\n' "$APK_SIGNING_KEY" > "$key"
+          else
+            printf '%s' "$APK_SIGNING_KEY" | base64 -d > "$key"
+          fi
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/derived.pem"
+          if ! cmp -s "$RUNNER_TEMP/derived.pem" keys/taney-sidestore-loopback.pem; then
+            echo "::error::APK_SIGNING_KEY does not match keys/taney-sidestore-loopback.pem"
+            exit 1
+          fi
+
+          rm -rf dist site
+          mkdir -p dist site
+          sh .github/scripts/build-apk.sh dist "$key" keys/taney-sidestore-loopback.pem
+          APK_VERSION=0-r1 sh .github/scripts/build-apk.sh dist/old "$key" keys/taney-sidestore-loopback.pem
+          cp dist/luci-app-sidestore-loopback-"$version".apk dist/packages.adb site/
+          cp keys/taney-sidestore-loopback.pem site/taney-sidestore-loopback.pem
+          cp dist/taney-sidestore-loopback.pem dist/ 2>/dev/null || cp keys/taney-sidestore-loopback.pem dist/taney-sidestore-loopback.pem
+          (cd site && sha256sum luci-app-sidestore-loopback-"$version".apk packages.adb taney-sidestore-loopback.pem > SHA256SUMS.txt)
+
+          cat > site/index.html <<EOF
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>SideStore Loopback signed APK feed</title>
+            <style>
+              body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #102033; }
+              code, pre { font-family: ui-monospace, monospace; }
+              pre { background: #f4f7fb; padding: 1rem; overflow-x: auto; }
+              a { color: #0b6aa2; }
+            </style>
+          </head>
+          <body>
+            <h1>SideStore Loopback signed APK feed</h1>
+            <p>Signed APKv3 repository for <a href="https://github.com/taney/luci-app-sidestore-loopback">luci-app-sidestore-loopback</a> ${version} on OpenWrt 25.12+. Installs with <code>apk add</code> without <code>--allow-untrusted</code>.</p>
+            <ul>
+              <li><a href="packages.adb">packages.adb</a> — signed repository index</li>
+              <li><a href="luci-app-sidestore-loopback-${version}.apk">luci-app-sidestore-loopback-${version}.apk</a> — signed package</li>
+              <li><a href="taney-sidestore-loopback.pem">taney-sidestore-loopback.pem</a> — feed public key (ECDSA P-256)</li>
+              <li><a href="SHA256SUMS.txt">SHA256SUMS.txt</a></li>
+            </ul>
+            <p>Public key SHA-256: <code>$(sha256sum keys/taney-sidestore-loopback.pem | cut -d ' ' -f1)</code></p>
+            <h2>Install on the router</h2>
+            <pre>wget -O /etc/apk/keys/taney-sidestore-loopback.pem \
+            https://taney.github.io/luci-app-sidestore-loopback/taney-sidestore-loopback.pem
+          echo https://taney.github.io/luci-app-sidestore-loopback/packages.adb \
+            &gt; /etc/apk/repositories.d/sidestore-loopback.list
+          apk update
+          apk add luci-app-sidestore-loopback</pre>
+          </body>
+          </html>
+          EOF
+          # The heredoc is indented to match the workflow; strip that indentation.
+          sed -i 's/^          //' site/index.html
+          ls -la site
+
+      - name: Test signed feed installation on OpenWrt
+        run: |
+          cp keys/taney-sidestore-loopback.pem dist/taney-sidestore-loopback.pem
+          bash .github/scripts/test-apk.sh "$VERSION" signed
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify the live GitHub Pages feed with OpenWrt apk
+        run: |
+          base=https://taney.github.io/luci-app-sidestore-loopback
+          for i in $(seq 1 30); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' "$base/packages.adb" || true)
+            if [ "$code" = 200 ]; then break; fi
+            sleep 5
+          done
+          for f in index.html packages.adb taney-sidestore-loopback.pem; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' "$base/$f")
+            echo "$base/$f -> $code"
+            test "$code" = 200
+          done
+
+          archive=v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/openwrt.tar.gz" \
+            https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-25.12.6-x86-64-generic-targz-rootfs.tar.gz
+          echo "d09cb68dd78a7f7b1c4ed788ad42162e07ec094b20f66b382cd4f91c9443970f  $RUNNER_TEMP/openwrt.tar.gz" | sha256sum -c -
+          root=$(mktemp -d)
+          sudo tar -xzf "$RUNNER_TEMP/openwrt.tar.gz" -C "$root"
+          curl -fsSL "$base/taney-sidestore-loopback.pem" | sudo tee "$root/etc/apk/keys/taney-sidestore-loopback.pem" >/dev/null
+          cmp keys/taney-sidestore-loopback.pem "$root/etc/apk/keys/taney-sidestore-loopback.pem"
+          echo "$base/packages.adb" | sudo tee "$root/etc/apk/repositories.d/sidestore-loopback.list"
+          sudo rm -f "$root/etc/apk/repositories.d/distfeeds.list"
+          sudo chroot "$root" /usr/bin/apk update
+          sudo chroot "$root" /usr/bin/apk add luci-app-sidestore-loopback
+          sudo chroot "$root" /usr/bin/apk info -e luci-app-sidestore-loopback
+          echo "Live feed installed without --allow-untrusted"
+
+          sudo chroot "$root" /usr/bin/apk del luci-app-sidestore-loopback
+          sudo rm -f "$root/etc/apk/keys/taney-sidestore-loopback.pem"
+          sudo rm -rf "$root/var/cache/apk"
+          if sudo chroot "$root" /usr/bin/apk add luci-app-sidestore-loopback; then
+            echo "Live feed installed without the public key" >&2
+            exit 1
+          fi
+          echo "Live feed rejected without the public key"
+          sudo rm -rf "$root"

@@ -4,8 +4,14 @@ on:
   pull_request:
     paths: &test_paths
       - 'root/**'
-      - '.github/scripts/test-nftables.sh'
+      - 'htdocs/**'
+      - 'scripts/**'
+      - 'Makefile'
+      - 'keys/**'
+      - '.github/scripts/**'
       - '.github/workflows/test.yml'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/pages.yml'
   push:
     branches: [main]
     paths: *test_paths
@@ -21,3 +27,63 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo sh .github/scripts/test-nftables.sh
+
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Prepare apk-tools and OpenWrt
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz
+          curl -fsSL --retry 3 -o alpine.tar.gz "https://dl-cdn.alpinelinux.org/alpine/$archive" ||
+            curl -fsSL --retry 3 -o alpine.tar.gz "https://mirrors.edge.kernel.org/alpine/$archive"
+          echo 'b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53  alpine.tar.gz' | sha256sum -c -
+
+          mkdir alpine
+          tar -xzf alpine.tar.gz -C alpine ./sbin/apk ./lib ./usr/lib
+          cat > alpine/apk <<'EOF'
+          #!/bin/sh
+          root=${0%/*}
+          exec "$root/lib/ld-musl-x86_64.so.1" --library-path "$root/lib:$root/usr/lib" "$root/sbin/apk" "$@"
+          EOF
+          chmod +x alpine/apk
+          alpine/apk --version
+
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/openwrt.tar.gz" \
+            https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-25.12.6-x86-64-generic-targz-rootfs.tar.gz
+          echo "d09cb68dd78a7f7b1c4ed788ad42162e07ec094b20f66b382cd4f91c9443970f  $RUNNER_TEMP/openwrt.tar.gz" | sha256sum -c -
+
+      - name: Unsigned development build still installs
+        run: |
+          version="$(sed -n 's/^PKG_VERSION:=//p' Makefile)-r$(sed -n 's/^PKG_RELEASE:=//p' Makefile)"
+          export PATH="$RUNNER_TEMP/alpine:$PATH"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          rm -rf dist
+          mkdir -p dist
+          sh .github/scripts/build-apk.sh dist
+          APK_VERSION=0-r1 sh .github/scripts/build-apk.sh dist/old
+          test ! -e dist/packages.adb
+          bash .github/scripts/test-apk.sh "$version" unsigned
+
+      - name: Signed build and packages.adb install without --allow-untrusted
+        run: |
+          version="$(sed -n 's/^PKG_VERSION:=//p' Makefile)-r$(sed -n 's/^PKG_RELEASE:=//p' Makefile)"
+          export PATH="$RUNNER_TEMP/alpine:$PATH"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          rm -rf dist
+          mkdir -p dist
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          # Ephemeral CI key. Never the production signing key.
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$key"
+          openssl pkey -in "$key" -pubout -out dist/taney-sidestore-loopback.pem
+          sh .github/scripts/build-apk.sh dist "$key" dist/taney-sidestore-loopback.pem
+          APK_VERSION=0-r1 sh .github/scripts/build-apk.sh dist/old "$key" dist/taney-sidestore-loopback.pem
+          keys=$(mktemp -d)
+          cp dist/taney-sidestore-loopback.pem "$keys/"
+          apk verify --keys-dir "$keys" dist/*.apk dist/packages.adb dist/test.adb dist/old/*.apk dist/old/packages.adb
+          bash .github/scripts/test-apk.sh "$version" signed

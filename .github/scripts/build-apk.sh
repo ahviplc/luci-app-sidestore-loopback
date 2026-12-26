@@ -1,5 +1,10 @@
 #!/bin/sh
 # Run from the repository root with apk-tools 3.
+# Usage: build-apk.sh DIST [PRIVATE_KEY PUBLIC_KEY]
+# Without a key the APK is unsigned (local development builds).
+# With a key the APK and the APKv3 index DIST/packages.adb are signed.
+# PKGNAME_SPEC controls how apk locates packages listed in packages.adb
+# (default: ${name}-${version}.apk, resolved relative to the index URL).
 set -eu
 umask 022
 export LC_ALL=C
@@ -50,10 +55,12 @@ apk mkpkg "$@" \
     --files "$work/data" --output "$package"
 
 [ "$#" -gt 0 ] || exit 0
+# apk resolves a relative --keys-dir incorrectly; always pass an absolute path.
 cp "$public_key" "$work/keys/"
+keys=$(cd "$work/keys" && pwd)
 spec="\${name}-\${version}.apk"
-apk mkndx "$@" --keys-dir "$work/keys" --pkgname-spec "$spec" \
+apk mkndx "$@" --keys-dir "$keys" --pkgname-spec "$spec" \
     --output "$dist/test.adb" "$package"
-apk mkndx "$@" --keys-dir "$work/keys" --pkgname-spec "${RELEASE_URL:?}/$spec" \
+apk mkndx "$@" --keys-dir "$keys" --pkgname-spec "${PKGNAME_SPEC:-$spec}" \
     --output "$dist/packages.adb" "$package"
-apk verify --keys-dir "$work/keys" "$package" "$dist/test.adb" "$dist/packages.adb"
+apk verify --keys-dir "$keys" "$package" "$dist/test.adb" "$dist/packages.adb"

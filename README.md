@@ -151,33 +151,40 @@ IP 10.7.0.1.65261 > 10.4.11.101.49152: Flags [SEW] ...   ← reflected by OpenWr
 
 **Requirements:** OpenWrt **25.12 or newer** (which uses `apk` and `fw4`/`nftables`), with LuCI installed. Dependencies `luci-base` and `nftables` are declared by the package.
 
-Use option A if the [latest release](https://github.com/taney/luci-app-sidestore-loopback/releases/latest) includes `packages.adb` and `sidestore.pub`. Otherwise, use option B or C.
+**Signed APK feed (recommended, no `--allow-untrusted`)**
 
-**Option A: install from the signed APK feed (recommended)**
+The signed APKv3 feed is published on GitHub Pages:
 
-SSH into the router as `root` and download the feed key:
+- Feed: <https://taney.github.io/luci-app-sidestore-loopback/>
+- Index: <https://taney.github.io/luci-app-sidestore-loopback/packages.adb>
+- Public key: <https://taney.github.io/luci-app-sidestore-loopback/taney-sidestore-loopback.pem>
 
-```sh
-wget -O /tmp/sidestore.pub \
-  https://github.com/taney/luci-app-sidestore-loopback/releases/latest/download/sidestore.pub &&
-    sha256sum /tmp/sidestore.pub
-```
-
-Compare the SHA-256 with the fingerprint in the release notes. If it matches, install the key and enable the feed.
+SSH into the router as `root`. These commands trust the feed public key, point `apk` at the signed `packages.adb` index, and install the package with signature checks enabled:
 
 ```sh
-cp /tmp/sidestore.pub /etc/apk/keys/ &&
-    printf '%s\n' https://github.com/taney/luci-app-sidestore-loopback/releases/latest/download/packages.adb \
-        > /etc/apk/repositories.d/sidestore.list &&
+wget -O /etc/apk/keys/taney-sidestore-loopback.pem \
+  https://taney.github.io/luci-app-sidestore-loopback/taney-sidestore-loopback.pem &&
+    echo https://taney.github.io/luci-app-sidestore-loopback/packages.adb \
+        > /etc/apk/repositories.d/sidestore-loopback.list &&
     apk update &&
     apk add luci-app-sidestore-loopback
 ```
 
-For subsequent upgrades, run `apk update && apk upgrade luci-app-sidestore-loopback`.
+The public key is ECDSA P-256, the same key type OpenWrt 25.12 uses for its own packages. Its SHA-256 is `98a1fdec5ba0e96be5b69db86e51975ad9368ee2b92508be09bd060a3f015d9b`. If `wget` is missing, use `uclient-fetch` with the same arguments.
 
-**Option B: download directly on the router**
+For later upgrades, run:
 
-SSH in as `root` and download both files. The manual examples use `1.1.0-r1`. For another [release](https://github.com/taney/luci-app-sidestore-loopback/releases), replace that version throughout the commands, including the tag and filenames. If `wget` is missing, use `uclient-fetch` with the same arguments.
+```sh
+apk update && apk upgrade luci-app-sidestore-loopback
+```
+
+`/etc/apk/keys/` and `/etc/apk/repositories.d/` are under `/etc`, so the key and the feed stay configured across `sysupgrade`.
+
+**Fallback: download the `.apk` directly**
+
+Use this if the router cannot reach GitHub Pages. The manual examples use `1.1.0-r1`. For another [release](https://github.com/taney/luci-app-sidestore-loopback/releases), replace that version throughout the commands, including the tag and filenames.
+
+Download on the router:
 
 ```sh
 wget -O /tmp/luci-app-sidestore-loopback-1.1.0-r1.apk \
@@ -186,16 +193,14 @@ wget -O /tmp/SHA256SUMS.txt \
   https://github.com/taney/luci-app-sidestore-loopback/releases/download/v1.1.0-r1/SHA256SUMS.txt
 ```
 
-**Option C: copy from your computer with `scp`**
-
-Download `luci-app-sidestore-loopback-1.1.0-r1.apk` and `SHA256SUMS.txt` from [v1.1.0-r1](https://github.com/taney/luci-app-sidestore-loopback/releases/tag/v1.1.0-r1). Replace `192.168.1.1` with your router's IP address.
+Or copy the same two files from your computer with `scp`. Replace `192.168.1.1` with your router's IP address.
 
 ```sh
 scp luci-app-sidestore-loopback-1.1.0-r1.apk SHA256SUMS.txt root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
 ```
 
-**For options B and C**, run this on the router. The APK installs only if its checksum matches. These manual installs use `--allow-untrusted` because they skip the feed key setup.
+Then, on the router, install only if the checksum matches. A direct file install skips the feed, so it uses `--allow-untrusted`:
 
 ```sh
 cd /tmp &&
@@ -406,6 +411,8 @@ rm -f /etc/nftables.d/99-sidestore.nft && fw4 reload
 ```
 Makefile                                   OpenWrt/LuCI package Makefile
 .github/workflows/release.yml              manual GitHub Actions release workflow
+.github/workflows/pages.yml                build and publish the signed APK feed to GitHub Pages
+keys/taney-sidestore-loopback.pem          public key for the signed APK feed
 .github/workflows/test.yml                 nftables tests on pull requests and main
 .github/scripts/build-apk.sh               build the APK and optional signed indexes
 .github/scripts/test-apk.sh                test installation, upgrade and removal
@@ -432,7 +439,7 @@ Update `PKG_VERSION` or `PKG_RELEASE` in the Makefile, then select **Actions →
 
 The workflow uses the commit timestamp as `SOURCE_DATE_EPOCH` for reproducible builds. It tests installation, upgrade, configuration preservation and removal on OpenWrt before publishing.
 
-For a signed feed, set the Actions secret `SIGN_PRIVATE_KEY` to an unencrypted RSA key (PEM or Base64-encoded PEM). With an empty secret, the workflow publishes the unsigned APK and its checksum, keeping any existing signed feed on Latest.
+The signed GitHub Pages feed is published by **Actions → Publish signed APK feed**. It signs the APK and `packages.adb` with the Actions secret `APK_SIGNING_KEY` (an unencrypted ECDSA P-256 private key) and checks that key against `keys/taney-sidestore-loopback.pem` before publishing. The same secret signs release assets when it is set. With an empty secret, the release workflow publishes the unsigned APK and its checksum.
 
 ## Community Ports (Older OpenWrt / GL.iNet)
 
